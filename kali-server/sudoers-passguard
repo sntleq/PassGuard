@@ -1,0 +1,10 @@
+# PassGuard restricted sudoers rule
+# Install with:
+#   sudo cp sudoers-passguard /etc/sudoers.d/passguard
+#   sudo chmod 440 /etc/sudoers.d/passguard
+#   sudo visudo -c
+#
+# Replace `kali` with your kali-server SSH username if different.
+# Verify unshadow path on kali-server with: which unshadow (usually /usr/sbin/unshadow)
+
+kali ALL=(root) NOPASSWD: /usr/sbin/unshadow /etc/passwd /etc/shadow

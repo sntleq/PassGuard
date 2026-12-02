@@ -1,0 +1,4 @@
+# Ensure Linux shell scripts and Kali config files always use LF line endings
+*.sh text eol=lf
+kali-server/* text eol=lf
+demo_wordlist.txt text eol=lf

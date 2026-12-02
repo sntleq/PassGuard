@@ -1,0 +1,251 @@
+{% extends "base.html" %}
+{% block title %}Account Audit{% endblock %}
+
+{% block content %}
+<p class="eyebrow">Remote account audit</p>
+
+<section class="hero-band">
+  <div>
+    <h1 class="hero-title">
+      Audit account <span class="accent-word">hashes</span> across the wire.
+    </h1>
+    <p class="hero-lead">
+      Pull combined shadow entries from <code>kali-server</code> over key-only SSH,
+      run <code>Hashcat</code> dictionary auditing against SHA-512 hashes, and inspect
+      pattern statistics with <code>pipal</code>.
+    </p>
+  </div>
+</section>
+
+<section class="content-section">
+  <div class="surface-panel">
+    <form method="post" action="{{ url_for('account_audit') }}" id="account-audit-form">
+      <div class="form-grid-2">
+        <div>
+          <label for="server_ip" class="field-label">kali-server IP address</label>
+          <input
+            type="text"
+            id="server_ip"
+            name="server_ip"
+            class="text-input"
+            value="{{ server_ip }}"
+            required
+          />
+        </div>
+        <div>
+          <label for="wordlist" class="field-label">Hashcat wordlist path</label>
+          <input
+            type="text"
+            id="wordlist"
+            name="wordlist"
+            class="text-input"
+            value="{{ wordlist }}"
+            required
+          />
+        </div>
+      </div>
+
+      <div class="spec-strip">
+        <span class="spec-item"><strong>SSH user</strong> <code>{{ cfg.ssh_user }}</code></span>
+        <span class="spec-item"><strong>Key</strong> <code>{{ cfg.ssh_key }}</code></span>
+        <span class="spec-item"><strong>Unshadow</strong> <code>{{ cfg.unshadow_bin }}</code></span>
+        <span class="spec-item">
+          <strong>Prefix</strong>
+          <code>{{ cfg.user_prefix if cfg.user_prefix else "(all)" }}</code>
+        </span>
+      </div>
+
+      <div class="actions-bar">
+        <button type="submit" id="run-audit-btn" class="btn btn-primary">
+          <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="4 17 10 11 4 5"></polyline>
+            <line x1="12" x2="20" y1="19" y2="19"></line>
+          </svg>
+          <span>Run Account Audit</span>
+        </button>
+        <span id="running-hint" class="field-note hidden" style="margin: 0;">
+          Pulling shadow hashes over SSH, running Hashcat, and compiling pipal report...
+        </span>
+      </div>
+    </form>
+  </div>
+
+  {% if report %}
+    {% if not report.ok %}
+      <div class="error-panel" role="alert">
+        <h2 class="error-title">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="10"></circle>
+            <line x1="12" x2="12" y1="8" y2="12"></line>
+            <line x1="12" x2="12.01" y1="16" y2="16"></line>
+          </svg>
+          Audit Failed
+        </h2>
+        <p class="error-body">{{ report.error }}</p>
+      </div>
+
+      {% if report.logs %}
+        <details class="log-disclosure" open>
+          <summary>
+            <span>Pipeline execution log</span>
+            <span class="mono">{{ report.logs | length }} entries</span>
+          </summary>
+          <pre class="terminal-pre">{{ report.logs | join('\n') }}</pre>
+        </details>
+      {% endif %}
+    {% else %}
+      <div class="section-heading-row">
+        <div>
+          <p class="eyebrow eyebrow-primary">Audit summary</p>
+          <h2 class="section-heading">Results overview</h2>
+        </div>
+        <span class="section-meta mono">{{ report.ran_at }} &middot; {{ report.server_ip }}</span>
+      </div>
+
+      <div class="editorial-grid editorial-grid-4">
+        <article class="grid-cell">
+          <div class="cell-head">
+            <span class="cell-index">01</span>
+          </div>
+          <p class="cell-metric">{{ report.total_count }}</p>
+          <p class="cell-label">Accounts audited</p>
+        </article>
+
+        <article class="grid-cell">
+          <div class="cell-head">
+            <span class="cell-index">02</span>
+          </div>
+          <p class="cell-metric text-fail">{{ report.cracked_count }}</p>
+          <p class="cell-label">Cracked</p>
+        </article>
+
+        <article class="grid-cell">
+          <div class="cell-head">
+            <span class="cell-index">03</span>
+          </div>
+          <p class="cell-metric text-pass">{{ report.uncracked_count }}</p>
+          <p class="cell-label">Resisted</p>
+        </article>
+
+        <article class="grid-cell">
+          <div class="cell-head">
+            <span class="cell-index">04</span>
+          </div>
+          <p class="cell-metric">{{ report.crack_rate }}%</p>
+          <p class="cell-label">Crack rate</p>
+        </article>
+      </div>
+
+      <div class="section-heading-row">
+        <div>
+          <p class="eyebrow eyebrow-primary">Per-account breakdown</p>
+          <h2 class="section-heading">Audited accounts</h2>
+        </div>
+        <span class="section-meta">{{ report.total_count }} entries</span>
+      </div>
+
+      <div class="table-wrap">
+        <table class="audit-table">
+          <thead>
+            <tr>
+              <th>Username</th>
+              <th>Hash Format</th>
+              <th>Status</th>
+              <th>Cracked Plaintext / Notes</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for acc in report.accounts %}
+            <tr>
+              <td class="mono">{{ acc.username }}</td>
+              <td><code>{{ acc.hash_type }}</code></td>
+              <td>
+                {% if acc.cracked %}
+                  <span class="status-tag status-cracked">Cracked</span>
+                {% else %}
+                  <span class="status-tag status-resisted">Resisted</span>
+                {% endif %}
+              </td>
+              <td>
+                {% if acc.cracked %}
+                  <code class="text-fail">{{ acc.plaintext }}</code>
+                {% elif acc.note %}
+                  <span class="text-muted">{{ acc.note }}</span>
+                {% else %}
+                  <span class="text-muted">Not matched in wordlist</span>
+                {% endif %}
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+
+      <div class="section-heading-row">
+        <div>
+          <p class="eyebrow eyebrow-primary">Statistical analysis</p>
+          <h2 class="section-heading">pipal Report</h2>
+        </div>
+        <span class="section-meta mono">wordlist: {{ report.wordlist }}</span>
+      </div>
+
+      <div class="terminal-panel">
+        <div class="terminal-bar">
+          <span class="terminal-title">
+            <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="4 17 10 11 4 5"></polyline>
+              <line x1="12" x2="20" y1="19" y2="19"></line>
+            </svg>
+            pipal stdout
+          </span>
+          <button type="button" id="copy-pipal-btn" class="btn btn-ghost">
+            Copy report
+          </button>
+        </div>
+        <pre id="pipal-output" class="terminal-pre">{{ report.pipal_output }}</pre>
+      </div>
+
+      {% if report.logs %}
+        <details class="log-disclosure">
+          <summary>
+            <span>Pipeline execution log</span>
+            <span class="mono">{{ report.logs | length }} steps</span>
+          </summary>
+          <pre class="terminal-pre">{{ report.logs | join('\n') }}</pre>
+        </details>
+      {% endif %}
+    {% endif %}
+  {% endif %}
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  (function () {
+    var form = document.getElementById("account-audit-form");
+    var btn = document.getElementById("run-audit-btn");
+    var hint = document.getElementById("running-hint");
+    if (form && btn) {
+      form.addEventListener("submit", function () {
+        btn.disabled = true;
+        var label = btn.querySelector("span");
+        if (label) label.textContent = "Running Audit...";
+        if (hint) hint.classList.remove("hidden");
+      });
+    }
+
+    var copyBtn = document.getElementById("copy-pipal-btn");
+    var pipalPre = document.getElementById("pipal-output");
+    if (copyBtn && pipalPre && navigator.clipboard) {
+      copyBtn.addEventListener("click", function () {
+        navigator.clipboard.writeText(pipalPre.textContent || "").then(function () {
+          copyBtn.textContent = "Copied";
+          setTimeout(function () {
+            copyBtn.textContent = "Copy report";
+          }, 1600);
+        });
+      });
+    }
+  })();
+</script>
+{% endblock %}
