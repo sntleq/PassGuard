@@ -30,25 +30,9 @@
   <header class="site-header">
     <div class="header-inner">
       <div class="header-left">
-        <a class="brand" href="{{ url_for('live_audit') }}">
+        <a class="brand" href="{{ url_for('dashboard') }}">
           PassGuard<span class="brand-dot">.</span>
         </a>
-        <nav class="site-nav" aria-label="Primary">
-          <a
-            href="{{ url_for('live_audit') }}"
-            class="nav-item {% if active_page == 'live' %}is-active{% endif %}"
-            {% if active_page == 'live' %}aria-current="page"{% endif %}
-          >
-            Live Audit
-          </a>
-          <a
-            href="{{ url_for('account_audit') }}"
-            class="nav-item {% if active_page == 'audit' %}is-active{% endif %}"
-            {% if active_page == 'audit' %}aria-current="page"{% endif %}
-          >
-            Account Audit
-          </a>
-        </nav>
       </div>
 
       <div class="header-right">
@@ -84,7 +68,7 @@
 
     <footer class="site-footer">
       <span>PassGuard</span>
-      <span>PAM &middot; zxcvbn &middot; Hashcat &middot; pipal</span>
+      <span>PAM &middot; Hashcat &middot; zxcvbn</span>
     </footer>
   </main>
 

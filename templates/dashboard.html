@@ -1,0 +1,545 @@
+{% extends "base.html" %}
+{% block title %}Account Audit{% endblock %}
+
+{% block content %}
+<p class="eyebrow">Password policy &amp; account audit</p>
+
+<section class="hero-band">
+  <div>
+    <h1 class="hero-title">
+      Audit stored <span class="accent-word">accounts</span> and block weak credentials.
+    </h1>
+    <p class="hero-lead">
+      Pull SHA-512 hashes from <code>kali-server</code> over key-only SSH, crack weak
+      passwords with <code>Hashcat</code>, estimate crack times with <code>zxcvbn</code>,
+      and proactively reject weak accounts before they are created.
+    </p>
+  </div>
+</section>
+
+<!-- Section 1: Reactive Account Audit -->
+<section class="content-section" id="audit">
+  <div class="section-heading-row">
+    <div>
+      <p class="eyebrow eyebrow-primary">Reactive audit</p>
+      <h2 class="section-heading">Stored account audit</h2>
+    </div>
+    <span class="section-meta">SSH &rarr; Hashcat &rarr; zxcvbn</span>
+  </div>
+
+  <div class="surface-panel">
+    <form method="post" action="{{ url_for('account_audit') }}" id="account-audit-form">
+      <div class="form-grid-2">
+        <div>
+          <label for="server_ip" class="field-label">kali-server IP address</label>
+          <input
+            type="text"
+            id="server_ip"
+            name="server_ip"
+            class="text-input"
+            value="{{ server_ip }}"
+            required
+          />
+        </div>
+        <div>
+          <label for="wordlist" class="field-label">Hashcat wordlist path</label>
+          <input
+            type="text"
+            id="wordlist"
+            name="wordlist"
+            class="text-input"
+            value="{{ wordlist }}"
+            required
+          />
+        </div>
+      </div>
+
+      <div class="spec-strip">
+        <span class="spec-item"><strong>SSH user</strong> <code>{{ cfg.ssh_user }}</code></span>
+        <span class="spec-item"><strong>Key</strong> <code>{{ cfg.ssh_key }}</code></span>
+        <span class="spec-item"><strong>Unshadow</strong> <code>{{ cfg.unshadow_bin }}</code></span>
+        <span class="spec-item">
+          <strong>Prefix</strong>
+          <code>{{ cfg.user_prefix if cfg.user_prefix else "(all)" }}</code>
+        </span>
+      </div>
+
+      <div class="actions-bar">
+        <button type="submit" id="run-audit-btn" class="btn btn-primary">
+          <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="4 17 10 11 4 5"></polyline>
+            <line x1="12" x2="20" y1="19" y2="19"></line>
+          </svg>
+          <span>Run Account Audit</span>
+        </button>
+        <span id="running-hint" class="field-note hidden" style="margin: 0;">
+          Pulling shadow hashes over SSH, running Hashcat, and scoring crack times with zxcvbn...
+        </span>
+      </div>
+    </form>
+  </div>
+
+  {% if report %}
+    {% if not report.ok %}
+      <div class="error-panel" role="alert">
+        <h3 class="error-title">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="10"></circle>
+            <line x1="12" x2="12" y1="8" y2="12"></line>
+            <line x1="12" x2="12.01" y1="16" y2="16"></line>
+          </svg>
+          Audit Failed
+        </h3>
+        <p class="error-body">{{ report.error }}</p>
+      </div>
+
+      {% if report.logs %}
+        <details class="log-disclosure" open>
+          <summary>
+            <span>Pipeline execution log</span>
+            <span class="mono">{{ report.logs | length }} entries</span>
+          </summary>
+          <pre class="terminal-pre">{{ report.logs | join('\n') }}</pre>
+        </details>
+      {% endif %}
+    {% else %}
+      <div class="section-heading-row">
+        <div>
+          <p class="eyebrow eyebrow-primary">Audit summary</p>
+          <h3 class="section-heading">Results overview</h3>
+        </div>
+        <span class="section-meta mono">{{ report.ran_at }} &middot; {{ report.server_ip }}</span>
+      </div>
+
+      <div class="editorial-grid editorial-grid-4">
+        <article class="grid-cell">
+          <div class="cell-head">
+            <span class="cell-index">01</span>
+          </div>
+          <p class="cell-metric">{{ report.total_count }}</p>
+          <p class="cell-label">Accounts audited</p>
+        </article>
+
+        <article class="grid-cell">
+          <div class="cell-head">
+            <span class="cell-index">02</span>
+          </div>
+          <p class="cell-metric text-fail">{{ report.cracked_count }}</p>
+          <p class="cell-label">Cracked</p>
+        </article>
+
+        <article class="grid-cell">
+          <div class="cell-head">
+            <span class="cell-index">03</span>
+          </div>
+          <p class="cell-metric text-pass">{{ report.uncracked_count }}</p>
+          <p class="cell-label">Resisted</p>
+        </article>
+
+        <article class="grid-cell">
+          <div class="cell-head">
+            <span class="cell-index">04</span>
+          </div>
+          <p class="cell-metric">{{ report.crack_rate }}%</p>
+          <p class="cell-label">Crack rate</p>
+        </article>
+      </div>
+
+      <div class="section-heading-row">
+        <div>
+          <p class="eyebrow eyebrow-primary">Per-account crack-time analysis</p>
+          <h3 class="section-heading">Audited accounts</h3>
+        </div>
+        <span class="section-meta">{{ report.total_count }} entries</span>
+      </div>
+
+      <div class="table-wrap">
+        <table class="audit-table">
+          <thead>
+            <tr>
+              <th>Account</th>
+              <th>Status</th>
+              <th>zxcvbn Score</th>
+              <th>Est. Crack Time</th>
+              <th>Plaintext &amp; Weakness Analysis</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for acc in report.accounts %}
+            <tr>
+              <td>
+                <div class="mono">{{ acc.username }}</div>
+                <div class="cell-sub mono">{{ acc.hash_type }}</div>
+              </td>
+              <td>
+                {% if acc.cracked %}
+                  <span class="status-tag status-cracked">Cracked</span>
+                {% else %}
+                  <span class="status-tag status-resisted">Resisted</span>
+                {% endif %}
+              </td>
+              <td>
+                {% if acc.evaluation %}
+                  <div class="mono {{ acc.evaluation.css_class }}-text">
+                    {{ acc.evaluation.score }} / 4
+                  </div>
+                  <div class="cell-sub">{{ acc.evaluation.label }}</div>
+                {% else %}
+                  <span class="text-muted">&mdash;</span>
+                {% endif %}
+              </td>
+              <td>
+                {% if acc.evaluation %}
+                  <div>{{ acc.evaluation.crack_offline_slow }}</div>
+                  <div class="cell-sub">
+                    Offline slow &middot; Online: {{ acc.evaluation.crack_online_throttled }}
+                  </div>
+                {% else %}
+                  <span class="text-muted">Not cracked</span>
+                {% endif %}
+              </td>
+              <td>
+                {% if acc.cracked and acc.evaluation %}
+                  <div class="pw-analysis-row">
+                    <code class="text-fail">{{ acc.plaintext }}</code>
+                    <span class="cell-sub mono">{{ acc.evaluation.guesses }} guesses</span>
+                  </div>
+                  {% if acc.evaluation.warning %}
+                    <div class="cell-sub text-warn">{{ acc.evaluation.warning }}</div>
+                  {% elif acc.evaluation.suggestions %}
+                    <div class="cell-sub">{{ acc.evaluation.suggestions[0] }}</div>
+                  {% endif %}
+                  {% if acc.evaluation.patterns %}
+                    <div class="mini-patterns">
+                      {% for p in acc.evaluation.patterns %}
+                        <span class="mini-tag">
+                          {{ p.pattern }}{% if p.dictionary %} ({{ p.dictionary }}){% endif %}
+                        </span>
+                      {% endfor %}
+                    </div>
+                  {% endif %}
+                {% elif acc.note %}
+                  <span class="text-muted">{{ acc.note }}</span>
+                {% else %}
+                  <span class="text-muted">Resisted dictionary attack &mdash; hash remains uncracked</span>
+                {% endif %}
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+
+      {% if report.logs %}
+        <details class="log-disclosure">
+          <summary>
+            <span>Pipeline execution log</span>
+            <span class="mono">{{ report.logs | length }} steps</span>
+          </summary>
+          <pre class="terminal-pre">{{ report.logs | join('\n') }}</pre>
+        </details>
+      {% endif %}
+    {% endif %}
+  {% endif %}
+</section>
+
+<!-- Section 2: Proactive Account Registration -->
+<section class="content-section section-divider" id="register">
+  <div class="section-heading-row">
+    <div>
+      <p class="eyebrow eyebrow-primary">Proactive enforcement</p>
+      <h2 class="section-heading">Register account on kali-server</h2>
+    </div>
+    <span class="section-meta">Requires zxcvbn &ge; {{ cfg.score_threshold }}/4 + PAM pwquality</span>
+  </div>
+
+  <div class="surface-panel">
+    <form method="post" action="{{ url_for('register_account') }}" id="register-form" autocomplete="off">
+      <input type="hidden" id="reg_server_ip" name="server_ip" value="{{ server_ip }}" />
+
+      <div class="form-grid-2">
+        <div>
+          <label for="username" class="field-label">New username (pg_* prefix)</label>
+          <input
+            type="text"
+            id="username"
+            name="username"
+            class="text-input"
+            placeholder="pg_alice"
+            value="{{ reg_username }}"
+            pattern="^pg_[a-z0-9_-]{1,28}$"
+            title="Start with pg_ followed by lowercase letters, digits, underscores, or hyphens"
+            required
+          />
+        </div>
+        <div>
+          <label for="reg-password" class="field-label">Candidate password</label>
+          <div class="input-wrap">
+            <input
+              type="password"
+              id="reg-password"
+              name="password"
+              class="text-input"
+              placeholder="Enter password to check &amp; provision..."
+              required
+            />
+            <button
+              type="button"
+              id="toggle-pw"
+              class="input-eye-btn"
+              aria-label="Show password"
+              title="Show password"
+            >
+              <svg id="eye-show" class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"></path>
+                <circle cx="12" cy="12" r="3"></circle>
+              </svg>
+              <svg id="eye-hide" class="icon-sm hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"></path>
+                <path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"></path>
+                <path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"></path>
+                <path d="m2 2 20 20"></path>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="actions-bar">
+        <button type="submit" id="register-btn" class="btn btn-primary">
+          <span>Check &amp; Create Account</span>
+          <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5 12h14"></path>
+            <path d="m12 5 7 7-7 7"></path>
+          </svg>
+        </button>
+        <span class="field-note" style="margin: 0;">
+          Scored with <code>zxcvbn</code> first; passing passwords are also verified by <code>kali-server</code> PAM <code>pwquality</code> before creation.
+        </span>
+      </div>
+    </form>
+  </div>
+
+  {% if reg_result %}
+    {% if reg_result.status == 'created' %}
+      <div class="success-panel" role="status">
+        <h3 class="success-title">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 6 9 17l-5-5"></path>
+          </svg>
+          Account Created
+        </h3>
+        <p class="error-body">{{ reg_result.message }} Re-run <strong>Account Audit</strong> above to verify it resists cracking.</p>
+      </div>
+    {% elif reg_result.status in ('blocked_zxcvbn', 'blocked_pam') %}
+      <div class="error-panel" role="alert">
+        <h3 class="error-title">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"></path>
+            <path d="m14.5 9.5-5 5"></path>
+            <path d="m9.5 9.5 5 5"></path>
+          </svg>
+          Registration Blocked
+        </h3>
+        <p class="error-body">{{ reg_result.message }}</p>
+      </div>
+    {% else %}
+      <div class="error-panel" role="alert">
+        <h3 class="error-title">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="10"></circle>
+            <line x1="12" x2="12" y1="8" y2="12"></line>
+            <line x1="12" x2="12.01" y1="16" y2="16"></line>
+          </svg>
+          Registration Error
+        </h3>
+        <p class="error-body">{{ reg_result.message }}</p>
+      </div>
+    {% endif %}
+
+    {% if reg_result.evaluation %}
+      {% set ev = reg_result.evaluation %}
+      <div class="surface-panel">
+        <div class="verdict-top">
+          <div>
+            <p class="eyebrow eyebrow-primary">Pre-registration evaluation &middot; {{ reg_result.username }}</p>
+            <h3 class="verdict-headline">
+              Score {{ ev.score }} / 4 &mdash;
+              <span class="{{ ev.css_class }}-text">{{ ev.label }}</span>
+            </h3>
+          </div>
+          <span class="verdict-stamp {% if reg_result.status == 'created' %}stamp-pass{% else %}stamp-fail{% endif %}">
+            {% if reg_result.status == 'created' %}
+              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20 6 9 17l-5-5"></path>
+              </svg>
+              CREATED
+            {% elif reg_result.status in ('blocked_zxcvbn', 'blocked_pam') %}
+              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M18 6 6 18"></path>
+                <path d="m6 6 12 12"></path>
+              </svg>
+              BLOCKED
+            {% else %}
+              ERROR
+            {% endif %}
+          </span>
+        </div>
+
+        <div
+          class="strength-bar"
+          role="meter"
+          aria-label="Password strength score"
+          aria-valuenow="{{ ev.score }}"
+          aria-valuemin="0"
+          aria-valuemax="4"
+        >
+          {% for step in range(5) %}
+            <div class="strength-seg {% if step <= ev.score %}{{ ev.css_class }}{% endif %}"></div>
+          {% endfor %}
+        </div>
+
+        <div class="spec-strip" style="margin-bottom: 0; border-bottom: 0; padding-bottom: 0;">
+          <span class="spec-item"><strong>Length</strong> <span class="mono">{{ ev.length }} chars</span></span>
+          <span class="spec-item"><strong>Estimated guesses</strong> <span class="mono">{{ ev.guesses }}</span></span>
+          <span class="spec-item"><strong>Policy threshold</strong> <span class="mono">&ge; {{ ev.threshold }}/4</span></span>
+        </div>
+      </div>
+
+      <div class="editorial-grid editorial-grid-4">
+        <article class="grid-cell">
+          <div class="cell-head">
+            <span class="cell-index">01</span>
+            <span class="cell-label mono">100 / hr</span>
+          </div>
+          <p class="cell-value">{{ ev.crack_online_throttled }}</p>
+          <p class="cell-label">Online &middot; Throttled</p>
+        </article>
+
+        <article class="grid-cell">
+          <div class="cell-head">
+            <span class="cell-index">02</span>
+            <span class="cell-label mono">10 / sec</span>
+          </div>
+          <p class="cell-value">{{ ev.crack_online_fast }}</p>
+          <p class="cell-label">Online &middot; Unthrottled</p>
+        </article>
+
+        <article class="grid-cell">
+          <div class="cell-head">
+            <span class="cell-index">03</span>
+            <span class="cell-label mono">10k / sec</span>
+          </div>
+          <p class="cell-value">{{ ev.crack_offline_slow }}</p>
+          <p class="cell-label">Offline &middot; Slow hash</p>
+        </article>
+
+        <article class="grid-cell">
+          <div class="cell-head">
+            <span class="cell-index">04</span>
+            <span class="cell-label mono">10B / sec</span>
+          </div>
+          <p class="cell-value">{{ ev.crack_offline_fast }}</p>
+          <p class="cell-label">Offline &middot; Fast hash</p>
+        </article>
+      </div>
+
+      <div class="split-panels">
+        <div class="detail-card">
+          <p class="eyebrow eyebrow-primary">Recommendations</p>
+          <h3 class="detail-card-title">Feedback</h3>
+          {% if ev.warning %}
+            <p class="warning-line">
+              <svg class="icon-sm" style="margin-top: 2px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"></path>
+                <path d="M12 9v4"></path>
+                <path d="M12 17h.01"></path>
+              </svg>
+              <span>{{ ev.warning }}</span>
+            </p>
+          {% endif %}
+          {% if ev.suggestions %}
+            <ul class="suggestion-list">
+              {% for tip in ev.suggestions %}
+                <li>{{ tip }}</li>
+              {% endfor %}
+            </ul>
+          {% else %}
+            <p class="field-note" style="margin-top: 0;">No additional improvements suggested &mdash; this password resists common pattern attacks.</p>
+          {% endif %}
+        </div>
+
+        <div class="detail-card">
+          <p class="eyebrow eyebrow-primary">Decomposition</p>
+          <h3 class="detail-card-title">Detected Patterns</h3>
+          {% if ev.patterns %}
+            <div class="pattern-list">
+              {% for p in ev.patterns %}
+                <span class="pattern-tag">
+                  {{ p.pattern }}{% if p.dictionary %} <span>({{ p.dictionary }})</span>{% endif %} &middot; <span>{{ p.length }}c</span>
+                </span>
+              {% endfor %}
+            </div>
+          {% else %}
+            <p class="field-note" style="margin-top: 0;">No predictable dictionary or sequence matches detected.</p>
+          {% endif %}
+        </div>
+      </div>
+    {% endif %}
+  {% endif %}
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  (function () {
+    // Loading state for Account Audit
+    var auditForm = document.getElementById("account-audit-form");
+    var auditBtn = document.getElementById("run-audit-btn");
+    var auditHint = document.getElementById("running-hint");
+    if (auditForm && auditBtn) {
+      auditForm.addEventListener("submit", function () {
+        auditBtn.disabled = true;
+        var label = auditBtn.querySelector("span");
+        if (label) label.textContent = "Running Audit...";
+        if (auditHint) auditHint.classList.remove("hidden");
+      });
+    }
+
+    // Keep registration server_ip synced with top IP input
+    var ipInput = document.getElementById("server_ip");
+    var regIpInput = document.getElementById("reg_server_ip");
+    if (ipInput && regIpInput) {
+      ipInput.addEventListener("input", function () {
+        regIpInput.value = ipInput.value;
+      });
+    }
+
+    // Show/hide password toggle
+    var pwInput = document.getElementById("reg-password");
+    var toggleBtn = document.getElementById("toggle-pw");
+    var eyeShow = document.getElementById("eye-show");
+    var eyeHide = document.getElementById("eye-hide");
+    if (pwInput && toggleBtn) {
+      toggleBtn.addEventListener("click", function () {
+        var hidden = pwInput.type === "password";
+        pwInput.type = hidden ? "text" : "password";
+        toggleBtn.setAttribute("aria-label", hidden ? "Hide password" : "Show password");
+        toggleBtn.setAttribute("title", hidden ? "Hide password" : "Show password");
+        if (eyeShow && eyeHide) {
+          eyeShow.classList.toggle("hidden", hidden);
+          eyeHide.classList.toggle("hidden", !hidden);
+        }
+      });
+    }
+
+    // Scroll to registration verdict after POST /register
+    {% if scroll_to %}
+    var target = document.getElementById("{{ scroll_to }}");
+    if (target) {
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+    {% endif %}
+  })();
+</script>
+{% endblock %}

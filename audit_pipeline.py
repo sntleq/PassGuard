@@ -1,9 +1,12 @@
 """
-PassGuard Account Audit Pipeline
-Wires together existing security tools end-to-end:
-  1. SSH wrapper (scripts/pull_unshadow.sh) -> pulls `sudo unshadow /etc/passwd /etc/shadow`
-  2. Hashcat (-m 1800, SHA-512 crypt)       -> cracks test account hashes against a wordlist
-  3. pipal                                  -> generates statistics report on cracked passwords
+PassGuard Account Audit & Proactive Enforcement Pipeline
+
+Two integrated flows built on existing security tools:
+  1. Account Audit (Reactive):
+       SSH (sudo unshadow) -> Hashcat (-m 1800, SHA-512) -> zxcvbn crack-time & weakness analysis
+  2. Account Registration (Proactive):
+       zxcvbn policy gate (blocks score < threshold) -> SSH (sudo passguard-create-user)
+       -> kali-server PAM pwquality (pwscore) + useradd + SHA-512 + chage
 """
 
 from __future__ import annotations
@@ -18,13 +21,43 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from zxcvbn import zxcvbn
+
 
 BASE_DIR = Path(__file__).resolve().parent
 PULL_SCRIPT = BASE_DIR / "scripts" / "pull_unshadow.sh"
+CREATE_USER_SCRIPT = BASE_DIR / "scripts" / "create_remote_user.sh"
 
 SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
 SAFE_USER_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 SAFE_BIN_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
+SAFE_NEW_ACCOUNT_RE = re.compile(r"^pg_[a-z0-9_-]{1,28}$")
+
+SCORE_META = {
+    0: {"label": "Very Weak", "css": "score-0"},
+    1: {"label": "Weak", "css": "score-1"},
+    2: {"label": "Fair", "css": "score-2"},
+    3: {"label": "Strong", "css": "score-3"},
+    4: {"label": "Very Strong", "css": "score-4"},
+}
+
+
+@dataclass
+class PasswordEvaluation:
+    score: int
+    label: str
+    css_class: str
+    passed: bool
+    threshold: int
+    length: int
+    guesses: str
+    crack_online_throttled: str
+    crack_online_fast: str
+    crack_offline_slow: str
+    crack_offline_fast: str
+    warning: str
+    suggestions: List[str] = field(default_factory=list)
+    patterns: List[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -33,6 +66,7 @@ class AccountResult:
     hash_type: str
     cracked: bool
     plaintext: Optional[str] = None
+    evaluation: Optional[PasswordEvaluation] = None
     note: Optional[str] = None
 
 
@@ -44,7 +78,6 @@ class AuditReport:
     server_ip: str = ""
     wordlist: str = ""
     accounts: List[AccountResult] = field(default_factory=list)
-    pipal_output: str = ""
     logs: List[str] = field(default_factory=list)
 
     @property
@@ -64,6 +97,54 @@ class AuditReport:
         if self.total_count == 0:
             return 0.0
         return round((self.cracked_count / self.total_count) * 100, 1)
+
+
+@dataclass
+class RegistrationResult:
+    username: str
+    status: str  # "created" | "blocked_zxcvbn" | "blocked_pam" | "error"
+    message: str
+    evaluation: Optional[PasswordEvaluation] = None
+
+
+def evaluate_password(
+    candidate: str,
+    threshold: int = 3,
+    user_inputs: Optional[List[str]] = None,
+) -> PasswordEvaluation:
+    """Score a plaintext password with zxcvbn and return structured crack-time analysis."""
+    raw = zxcvbn(candidate, user_inputs=user_inputs or [])
+    score = int(raw["score"])
+    meta = SCORE_META.get(score, SCORE_META[0])
+    crack_times = raw["crack_times_display"]
+    feedback = raw["feedback"]
+
+    patterns = []
+    for match in raw.get("sequence", []):
+        patterns.append(
+            {
+                "pattern": match.get("pattern", "unknown"),
+                "dictionary": match.get("dictionary_name"),
+                "length": len(match.get("token", "")),
+            }
+        )
+
+    return PasswordEvaluation(
+        score=score,
+        label=meta["label"],
+        css_class=meta["css"],
+        passed=score >= threshold,
+        threshold=threshold,
+        length=len(candidate),
+        guesses=f"{int(raw['guesses']):,}",
+        crack_online_throttled=crack_times["online_throttling_100_per_hour"],
+        crack_online_fast=crack_times["online_no_throttling_10_per_second"],
+        crack_offline_slow=crack_times["offline_slow_hashing_1e4_per_second"],
+        crack_offline_fast=crack_times["offline_fast_hashing_1e10_per_second"],
+        warning=feedback.get("warning") or "",
+        suggestions=feedback.get("suggestions") or [],
+        patterns=patterns,
+    )
 
 
 def _detect_hash_type(hash_str: str) -> str:
@@ -132,10 +213,11 @@ def run_account_audit(
     unshadow_bin: str,
     wordlist: str,
     user_prefix: str = "pg_",
+    score_threshold: int = 3,
 ) -> AuditReport:
     report = AuditReport(ok=False, server_ip=server_ip, wordlist=wordlist)
 
-    # Basic input validation before invoking external tools
+    # Validate inputs before invoking external tools
     if not server_ip or not SAFE_HOST_RE.match(server_ip):
         report.error = f"Invalid server IP/hostname: {server_ip!r}"
         return report
@@ -150,7 +232,6 @@ def run_account_audit(
     bash_bin = shutil.which("bash")
     ssh_bin = shutil.which("ssh")
     hashcat_bin = shutil.which("hashcat")
-    pipal_bin = shutil.which("pipal")
 
     missing = []
     if not bash_bin:
@@ -159,13 +240,11 @@ def run_account_audit(
         missing.append("ssh")
     if not hashcat_bin:
         missing.append("hashcat")
-    if not pipal_bin:
-        missing.append("pipal")
 
     if missing:
         report.error = (
             f"Missing required Kali tool(s): {', '.join(missing)}. "
-            "Run the Account Audit from your kali-auditor VM where ssh, hashcat, and pipal are installed."
+            "Run the Account Audit from your kali-auditor VM where ssh and hashcat are installed."
         )
         return report
 
@@ -192,7 +271,6 @@ def run_account_audit(
         hashes_file = tmp / "sha512_hashes.txt"
         cracked_file = tmp / "cracked.txt"
         pot_file = tmp / "passguard.pot"
-        plaintexts_file = tmp / "plaintexts.txt"
 
         # Step 1: Pull unshadow output over SSH
         report.logs.append(
@@ -218,7 +296,7 @@ def run_account_audit(
         except subprocess.TimeoutExpired:
             report.error = (
                 f"SSH connection to {server_ip} timed out after 30s. "
-                "Verify both VMs are on the same Bridged Wi-Fi/hotspot and pingable."
+                "Verify both VMs are reachable on the Host-Only network."
             )
             return report
 
@@ -328,19 +406,23 @@ def run_account_audit(
                 "[2/3] Skipped Hashcat — no SHA-512 ($6$) hashes found in target accounts."
             )
 
-        # Build per-account results
-        cracked_plaintexts: List[str] = []
+        # Step 3: Enrich every cracked account with zxcvbn crack-time & weakness analysis
+        cracked_scored = 0
         for username, hash_str in entries:
             hash_type = _detect_hash_type(hash_str)
             if hash_str in cracked_map:
                 pt = cracked_map[hash_str]
-                cracked_plaintexts.append(pt)
+                ev = evaluate_password(
+                    pt, threshold=score_threshold, user_inputs=[username]
+                )
+                cracked_scored += 1
                 report.accounts.append(
                     AccountResult(
                         username=username,
                         hash_type=hash_type,
                         cracked=True,
                         plaintext=pt,
+                        evaluation=ev,
                     )
                 )
             else:
@@ -356,41 +438,161 @@ def run_account_audit(
                     )
                 )
 
-        # Step 3: Run pipal on cracked plaintexts
-        if cracked_plaintexts:
-            plaintexts_file.write_text(
-                "\n".join(cracked_plaintexts) + "\n", encoding="utf-8"
-            )
-            report.logs.append(
-                f"[3/3] Running pipal on {len(cracked_plaintexts)} cracked password(s)..."
-            )
-            try:
-                pipal_proc = subprocess.run(
-                    [pipal_bin, str(plaintexts_file)],
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired:
-                report.error = "pipal timed out while analyzing cracked passwords."
-                return report
-
-            if pipal_proc.returncode != 0:
-                err_detail = (pipal_proc.stderr or pipal_proc.stdout).strip()
-                report.error = f"pipal failed (exit {pipal_proc.returncode}): {err_detail}"
-                return report
-
-            report.pipal_output = pipal_proc.stdout.strip()
-            report.logs.append("    pipal report generated successfully.")
-        else:
-            report.logs.append(
-                "[3/3] Skipped pipal — 0 passwords were cracked."
-            )
-            report.pipal_output = (
-                "No passwords were cracked against the selected wordlist.\n"
-                "All audited accounts resisted this dictionary attack."
-            )
+        report.logs.append(
+            f"[3/3] Scored {cracked_scored} cracked password(s) with zxcvbn for crack-time & weakness analysis."
+        )
 
     report.ok = True
     return report
+
+
+def register_remote_account(
+    username: str,
+    password: str,
+    server_ip: str,
+    ssh_user: str,
+    ssh_key: str,
+    score_threshold: int = 3,
+) -> RegistrationResult:
+    """
+    Proactively evaluate a new account's password with zxcvbn.
+    - Blocks immediately if zxcvbn score < score_threshold.
+    - Otherwise invokes the restricted SSH helper on kali-server, which also checks
+      PAM pwquality (pwscore) and provisions the Linux account with SHA-512 + chage.
+    """
+    username = username.strip().lower()
+    if not SAFE_NEW_ACCOUNT_RE.match(username):
+        return RegistrationResult(
+            username=username,
+            status="error",
+            message=(
+                "Username must start with 'pg_' and contain only lowercase letters, "
+                "digits, underscores, or hyphens (e.g. pg_alice)."
+            ),
+        )
+
+    if not password:
+        return RegistrationResult(
+            username=username,
+            status="error",
+            message="Password cannot be empty.",
+        )
+
+    if "\n" in password or "\r" in password:
+        return RegistrationResult(
+            username=username,
+            status="error",
+            message="Password cannot contain newline characters.",
+        )
+
+    evaluation = evaluate_password(
+        password, threshold=score_threshold, user_inputs=[username]
+    )
+
+    if not evaluation.passed:
+        return RegistrationResult(
+            username=username,
+            status="blocked_zxcvbn",
+            message=(
+                f"Blocked before reaching kali-server: zxcvbn scored {evaluation.score}/4 "
+                f"({evaluation.label}), below the required {score_threshold}/4 threshold."
+            ),
+            evaluation=evaluation,
+        )
+
+    # Passed zxcvbn — now enforce PAM pwquality and create the user on kali-server
+    if not server_ip or not SAFE_HOST_RE.match(server_ip):
+        return RegistrationResult(
+            username=username,
+            status="error",
+            message=f"Invalid server IP/hostname: {server_ip!r}",
+            evaluation=evaluation,
+        )
+    if not ssh_user or not SAFE_USER_RE.match(ssh_user):
+        return RegistrationResult(
+            username=username,
+            status="error",
+            message=f"Invalid SSH username: {ssh_user!r}",
+            evaluation=evaluation,
+        )
+
+    bash_bin = shutil.which("bash")
+    ssh_bin = shutil.which("ssh")
+    if not bash_bin or not ssh_bin:
+        return RegistrationResult(
+            username=username,
+            status="error",
+            message=(
+                "Password passed zxcvbn, but ssh/bash is not available here. "
+                "Run PassGuard from kali-auditor to create accounts on kali-server."
+            ),
+            evaluation=evaluation,
+        )
+
+    ssh_key_path = _resolve_path(ssh_key)
+    if not ssh_key_path.exists():
+        return RegistrationResult(
+            username=username,
+            status="error",
+            message=f"Password passed zxcvbn, but SSH private key was not found at {ssh_key_path}.",
+            evaluation=evaluation,
+        )
+
+    if not CREATE_USER_SCRIPT.exists():
+        return RegistrationResult(
+            username=username,
+            status="error",
+            message=f"SSH registration wrapper not found at {CREATE_USER_SCRIPT}.",
+            evaluation=evaluation,
+        )
+
+    cmd = [
+        bash_bin,
+        str(CREATE_USER_SCRIPT),
+        server_ip,
+        ssh_user,
+        str(ssh_key_path),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=f"{username}\n{password}\n",
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return RegistrationResult(
+            username=username,
+            status="error",
+            message=f"SSH connection to {server_ip} timed out while creating '{username}'.",
+            evaluation=evaluation,
+        )
+
+    if proc.returncode == 0:
+        out_msg = (proc.stdout or "").strip() or (
+            f"Account '{username}' created on kali-server."
+        )
+        return RegistrationResult(
+            username=username,
+            status="created",
+            message=out_msg,
+            evaluation=evaluation,
+        )
+
+    err_msg = (proc.stderr or proc.stdout or "Unknown SSH error").strip()
+    if proc.returncode == 6 or "PAM pwquality" in err_msg:
+        return RegistrationResult(
+            username=username,
+            status="blocked_pam",
+            message=err_msg,
+            evaluation=evaluation,
+        )
+
+    return RegistrationResult(
+        username=username,
+        status="error",
+        message=f"Failed to create '{username}' on kali-server (exit {proc.returncode}): {err_msg}",
+        evaluation=evaluation,
+    )

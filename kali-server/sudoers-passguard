@@ -7,4 +7,4 @@
 # Replace `kali` with your kali-server SSH username if different.
 # Verify unshadow path on kali-server with: which unshadow (usually /usr/sbin/unshadow)
 
-kali ALL=(root) NOPASSWD: /usr/sbin/unshadow /etc/passwd /etc/shadow
+kali ALL=(root) NOPASSWD: /usr/sbin/unshadow /etc/passwd /etc/shadow, /usr/local/sbin/passguard-create-user

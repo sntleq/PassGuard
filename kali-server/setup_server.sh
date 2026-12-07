@@ -4,7 +4,7 @@
 #   sudo bash setup_server.sh <ssh_user> [auditor_ip]
 #
 # Example:
-#   sudo bash setup_server.sh kali 192.168.1.50
+#   sudo bash setup_server.sh kali 192.168.56.20
 #
 # Note: If [auditor_ip] is provided AND ~/.ssh/authorized_keys exists for <ssh_user>,
 #       this script also locks down OpenSSH to key-only auth from that IP.
@@ -15,6 +15,7 @@ set -euo pipefail
 SSH_USER="${1:-kali}"
 AUDITOR_IP="${2:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CREATE_HELPER_DST="/usr/local/sbin/passguard-create-user"
 
 if [[ "$EUID" -ne 0 ]]; then
   echo "[!] Please run with sudo: sudo bash $0 <ssh_user> [auditor_ip]"
@@ -26,9 +27,9 @@ if ! id "$SSH_USER" &>/dev/null; then
   exit 1
 fi
 
-echo "[1/6] Installing required packages (libpam-pwquality, openssh-server, john)..."
+echo "[1/7] Installing required packages (libpam-pwquality, libpwquality-tools, openssh-server, john)..."
 apt-get update -qq
-apt-get install -y libpam-pwquality openssh-server john
+apt-get install -y libpam-pwquality libpwquality-tools openssh-server john
 
 UNSHADOW_BIN="$(command -v unshadow || true)"
 if [[ -z "$UNSHADOW_BIN" ]]; then
@@ -37,8 +38,8 @@ if [[ -z "$UNSHADOW_BIN" ]]; then
 fi
 echo "    Found unshadow at: $UNSHADOW_BIN"
 
-echo "[2/6] Creating 6 test accounts (weak, medium, strong) with SHA-512 hashes..."
-# Created BEFORE enforcing strict PAM rules so weak test passwords are set cleanly.
+echo "[2/7] Creating 6 test accounts (weak, medium, strong) with SHA-512 hashes..."
+# Created BEFORE enforcing strict PAM rules so weak legacy test passwords are set cleanly.
 # Using `chpasswd -c SHA512` creates $6$ hashes compatible with Hashcat (-m 1800).
 declare -A TEST_USERS=(
   ["pg_weak1"]="password123"
@@ -59,14 +60,14 @@ for user in pg_weak1 pg_weak2 pg_weak3 pg_med1 pg_med2 pg_strong1; do
   printf '%s:%s\n' "$user" "${TEST_USERS[$user]}" | chpasswd -c SHA512
 done
 
-echo "[3/6] Configuring password aging (chage) on test accounts..."
+echo "[3/7] Configuring password aging (chage) on test accounts..."
 chage -m 1 -M 30 -W 7 pg_weak1
 chage -m 1 -M 90 -W 14 pg_strong1
 echo "    Applied password aging:"
 echo "      - pg_weak1:   min 1d, max 30d, warn 7d"
 echo "      - pg_strong1: min 1d, max 90d, warn 14d"
 
-echo "[4/6] Applying PAM password policy (/etc/security/pwquality.conf & common-password)..."
+echo "[4/7] Applying PAM password policy (/etc/security/pwquality.conf & common-password)..."
 cp "$SCRIPT_DIR/pwquality.conf" /etc/security/pwquality.conf
 chmod 644 /etc/security/pwquality.conf
 
@@ -82,16 +83,22 @@ if [[ -f /etc/pam.d/common-password ]]; then
 fi
 echo "    PAM policy applied (minlen=12, upper/lower/digit/symbol, dictcheck=1)."
 
-echo "[5/6] Installing restricted sudoers rule (/etc/sudoers.d/passguard)..."
+echo "[5/7] Installing restricted account-creation helper (${CREATE_HELPER_DST})..."
+cp "$SCRIPT_DIR/passguard-create-user" "$CREATE_HELPER_DST"
+chown root:root "$CREATE_HELPER_DST"
+chmod 755 "$CREATE_HELPER_DST"
+echo "    Installed ${CREATE_HELPER_DST} (enforces pg_* prefix + pwquality + SHA-512 + chage)."
+
+echo "[6/7] Installing restricted sudoers rule (/etc/sudoers.d/passguard)..."
 cat > /etc/sudoers.d/passguard <<EOF
-# PassGuard — allow SSH auditor user to run unshadow only, no password prompt
-${SSH_USER} ALL=(root) NOPASSWD: ${UNSHADOW_BIN} /etc/passwd /etc/shadow
+# PassGuard — allow SSH auditor user to run unshadow and passguard-create-user only
+${SSH_USER} ALL=(root) NOPASSWD: ${UNSHADOW_BIN} /etc/passwd /etc/shadow, ${CREATE_HELPER_DST}
 EOF
 chmod 440 /etc/sudoers.d/passguard
 visudo -c -f /etc/sudoers.d/passguard
 echo "    Sudoers rule installed and verified for user '${SSH_USER}'."
 
-echo "[6/6] Enabling OpenSSH server..."
+echo "[7/7] Enabling OpenSSH server..."
 systemctl enable --now ssh
 
 USER_HOME="$(getent passwd "$SSH_USER" | cut -d: -f6)"

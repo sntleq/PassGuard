@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# PassGuard — restricted root helper installed to /usr/local/sbin/passguard-create-user
+# Invoked via NOPASSWD sudo over SSH with NO arguments.
+# Reads two lines from stdin:
+#   Line 1: username (must match ^pg_[a-z0-9_-]{1,28}$)
+#   Line 2: password (validated against /etc/security/pwquality.conf via pwscore)
+
+set -euo pipefail
+
+if [[ "$EUID" -ne 0 ]]; then
+  echo "Must be run as root." >&2
+  exit 1
+fi
+
+if [[ "$#" -ne 0 ]]; then
+  echo "No arguments permitted; pass username and password on stdin." >&2
+  exit 2
+fi
+
+IFS= read -r USERNAME || true
+IFS= read -r PASSWORD || true
+
+if [[ ! "$USERNAME" =~ ^pg_[a-z0-9_-]{1,28}$ ]]; then
+  echo "Invalid username '$USERNAME'. Must start with 'pg_' and contain only lowercase letters, digits, '_' or '-' (max 31 chars)." >&2
+  exit 3
+fi
+
+if [[ -z "$PASSWORD" ]]; then
+  echo "Password cannot be empty." >&2
+  exit 4
+fi
+
+if id "$USERNAME" &>/dev/null; then
+  echo "Account '$USERNAME' already exists on kali-server." >&2
+  exit 5
+fi
+
+# Enforce kali-server's OS-level PAM pwquality policy (/etc/security/pwquality.conf)
+if command -v pwscore &>/dev/null; then
+  PWSCORE_OUT=""
+  if ! PWSCORE_OUT="$(printf '%s\n' "$PASSWORD" | pwscore "$USERNAME" 2>&1)"; then
+    REASON="$(echo "$PWSCORE_OUT" | tr '\n' ' ' | sed 's/  */ /g; s/^ *//; s/ *$//')"
+    echo "Rejected by kali-server PAM pwquality policy: ${REASON}" >&2
+    exit 6
+  fi
+fi
+
+# Create Linux user with SHA-512 ($6$) hash and password aging
+useradd -m -s /bin/bash "$USERNAME"
+printf '%s:%s\n' "$USERNAME" "$PASSWORD" | chpasswd -c SHA512
+chage -m 1 -M 90 -W 14 "$USERNAME"
+
+echo "Created account '${USERNAME}' on kali-server (SHA-512 hash, 90-day password aging)."

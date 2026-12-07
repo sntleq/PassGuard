@@ -1,32 +1,34 @@
 """
-PassGuard — Flask Web Dashboard (kali-auditor)
+PassGuard — Unified Password Policy & Account Audit Dashboard (kali-auditor)
 
-Two audit paths wired to existing security tools:
-  1. Live Audit (/)         — Scores any candidate password instantly with zxcvbn.
-  2. Account Audit (/audit) — Pulls hashes over SSH (unshadow), cracks with Hashcat,
-                              and analyzes cracked passwords with pipal.
+Single-page dashboard combining:
+  - Reactive Account Audit (POST /audit):
+      SSH (sudo unshadow) -> Hashcat (-m 1800) -> zxcvbn crack-time & weakness analysis
+  - Proactive Account Registration (POST /register):
+      zxcvbn policy gate -> SSH (sudo passguard-create-user) -> PAM pwquality + useradd + chage
 """
 
 from __future__ import annotations
 
 import os
-from dotenv import load_dotenv
-from flask import Flask, render_template, request
-from zxcvbn import zxcvbn
+from typing import Optional
 
-from audit_pipeline import AuditReport, run_account_audit
+from dotenv import load_dotenv
+from flask import Flask, redirect, render_template, request, url_for
+
+from audit_pipeline import (
+    AuditReport,
+    RegistrationResult,
+    register_remote_account,
+    run_account_audit,
+)
 
 load_dotenv()
 
 app = Flask(__name__)
 
-SCORE_META = {
-    0: {"label": "Very Weak", "css": "score-0"},
-    1: {"label": "Weak", "css": "score-1"},
-    2: {"label": "Fair", "css": "score-2"},
-    3: {"label": "Strong", "css": "score-3"},
-    4: {"label": "Very Strong", "css": "score-4"},
-}
+# Keeps the latest audit report visible when registering a new user on the same page
+_last_report: Optional[AuditReport] = None
 
 
 def get_config() -> dict:
@@ -37,7 +39,7 @@ def get_config() -> dict:
     threshold = max(0, min(4, threshold))
 
     return {
-        "server_ip": os.getenv("PASSGUARD_SERVER_IP", "192.168.1.40"),
+        "server_ip": os.getenv("PASSGUARD_SERVER_IP", "192.168.56.10"),
         "ssh_user": os.getenv("PASSGUARD_SSH_USER", "kali"),
         "ssh_key": os.getenv("PASSGUARD_SSH_KEY", "/home/kali/.ssh/id_ed25519"),
         "unshadow_bin": os.getenv("PASSGUARD_UNSHADOW_BIN", "/usr/sbin/unshadow"),
@@ -47,85 +49,85 @@ def get_config() -> dict:
     }
 
 
-@app.route("/", methods=["GET", "POST"])
-def live_audit():
-    cfg = get_config()
-    threshold = cfg["score_threshold"]
-    result = None
-
-    if request.method == "POST":
-        candidate = request.form.get("password", "")
-        if candidate:
-            # zxcvbn uses its own built-in dictionaries and pattern matchers (no external wordlist needed)
-            raw = zxcvbn(candidate)
-            score = int(raw["score"])
-            meta = SCORE_META.get(score, SCORE_META[0])
-            crack_times = raw["crack_times_display"]
-            feedback = raw["feedback"]
-
-            patterns = []
-            for match in raw.get("sequence", []):
-                patterns.append(
-                    {
-                        "pattern": match.get("pattern", "unknown"),
-                        "dictionary": match.get("dictionary_name"),
-                        "length": len(match.get("token", "")),
-                    }
-                )
-
-            result = {
-                "score": score,
-                "label": meta["label"],
-                "css_class": meta["css"],
-                "passed": score >= threshold,
-                "threshold": threshold,
-                "length": len(candidate),
-                "guesses": f"{int(raw['guesses']):,}",
-                "crack_online_throttled": crack_times["online_throttling_100_per_hour"],
-                "crack_online_fast": crack_times["online_no_throttling_10_per_second"],
-                "crack_offline_slow": crack_times["offline_slow_hashing_1e4_per_second"],
-                "crack_offline_fast": crack_times["offline_fast_hashing_1e10_per_second"],
-                "warning": feedback.get("warning") or "",
-                "suggestions": feedback.get("suggestions") or [],
-                "patterns": patterns,
-            }
-
+def _render_dashboard(
+    cfg: dict,
+    server_ip: Optional[str] = None,
+    wordlist: Optional[str] = None,
+    report: Optional[AuditReport] = None,
+    reg_result: Optional[RegistrationResult] = None,
+    reg_username: str = "",
+    scroll_to: str = "",
+):
     return render_template(
-        "live_audit.html",
-        active_page="live",
-        threshold=threshold,
-        result=result,
+        "dashboard.html",
+        cfg=cfg,
+        server_ip=server_ip or cfg["server_ip"],
+        wordlist=wordlist or cfg["wordlist"],
+        report=report,
+        reg_result=reg_result,
+        reg_username=reg_username,
+        scroll_to=scroll_to,
     )
+
+
+@app.route("/", methods=["GET"])
+def dashboard():
+    cfg = get_config()
+    return _render_dashboard(cfg=cfg, report=_last_report)
 
 
 @app.route("/audit", methods=["GET", "POST"])
 def account_audit():
+    global _last_report
+    if request.method == "GET":
+        return redirect(url_for("dashboard"))
+
     cfg = get_config()
-    report: AuditReport | None = None
+    server_ip = (request.form.get("server_ip") or cfg["server_ip"]).strip()
+    wordlist = (request.form.get("wordlist") or cfg["wordlist"]).strip()
 
-    # Allow quick demo-day override of server IP or wordlist from the dashboard form
-    server_ip = cfg["server_ip"]
-    wordlist = cfg["wordlist"]
+    report = run_account_audit(
+        server_ip=server_ip,
+        ssh_user=cfg["ssh_user"],
+        ssh_key=cfg["ssh_key"],
+        unshadow_bin=cfg["unshadow_bin"],
+        wordlist=wordlist,
+        user_prefix=cfg["user_prefix"],
+        score_threshold=cfg["score_threshold"],
+    )
+    _last_report = report
 
-    if request.method == "POST":
-        server_ip = (request.form.get("server_ip") or cfg["server_ip"]).strip()
-        wordlist = (request.form.get("wordlist") or cfg["wordlist"]).strip()
-        report = run_account_audit(
-            server_ip=server_ip,
-            ssh_user=cfg["ssh_user"],
-            ssh_key=cfg["ssh_key"],
-            unshadow_bin=cfg["unshadow_bin"],
-            wordlist=wordlist,
-            user_prefix=cfg["user_prefix"],
-        )
-
-    return render_template(
-        "account_audit.html",
-        active_page="audit",
+    return _render_dashboard(
         cfg=cfg,
         server_ip=server_ip,
         wordlist=wordlist,
         report=report,
+    )
+
+
+@app.route("/register", methods=["POST"])
+def register_account():
+    cfg = get_config()
+    server_ip = (request.form.get("server_ip") or cfg["server_ip"]).strip()
+    username = (request.form.get("username") or "").strip()
+    password = request.form.get("password") or ""
+
+    reg_result = register_remote_account(
+        username=username,
+        password=password,
+        server_ip=server_ip,
+        ssh_user=cfg["ssh_user"],
+        ssh_key=cfg["ssh_key"],
+        score_threshold=cfg["score_threshold"],
+    )
+
+    return _render_dashboard(
+        cfg=cfg,
+        server_ip=server_ip,
+        report=_last_report,
+        reg_result=reg_result,
+        reg_username="" if reg_result.status == "created" else username,
+        scroll_to="register",
     )
 
 
