@@ -309,6 +309,15 @@
         </div>
       </div>
 
+      <ul class="policy-rules" id="pam-policy-rules" aria-label="Password policy requirements">
+        <li class="policy-rule" data-rule="minlen"><span class="rule-dot" aria-hidden="true"></span>At least 12 characters</li>
+        <li class="policy-rule" data-rule="upper"><span class="rule-dot" aria-hidden="true"></span>1 uppercase (A&ndash;Z)</li>
+        <li class="policy-rule" data-rule="lower"><span class="rule-dot" aria-hidden="true"></span>1 lowercase (a&ndash;z)</li>
+        <li class="policy-rule" data-rule="digit"><span class="rule-dot" aria-hidden="true"></span>1 digit (0&ndash;9)</li>
+        <li class="policy-rule" data-rule="symbol"><span class="rule-dot" aria-hidden="true"></span>1 symbol (!@#$&hellip;)</li>
+        <li class="policy-rule"><span class="rule-dot" aria-hidden="true"></span>No dictionary words &amp; zxcvbn &ge; {{ cfg.score_threshold }}/4</li>
+      </ul>
+
       <div class="actions-bar">
         <button type="submit" id="register-btn" class="btn btn-primary">
           <span>Check &amp; Create Account</span>
@@ -531,6 +540,24 @@
           eyeShow.classList.toggle("hidden", hidden);
           eyeHide.classList.toggle("hidden", !hidden);
         }
+      });
+    }
+
+    if (pwInput) {
+      var ruleEls = {
+        minlen: document.querySelector('[data-rule="minlen"]'),
+        upper: document.querySelector('[data-rule="upper"]'),
+        lower: document.querySelector('[data-rule="lower"]'),
+        digit: document.querySelector('[data-rule="digit"]'),
+        symbol: document.querySelector('[data-rule="symbol"]')
+      };
+      pwInput.addEventListener("input", function () {
+        var v = pwInput.value || "";
+        if (ruleEls.minlen) ruleEls.minlen.classList.toggle("is-met", v.length >= 12);
+        if (ruleEls.upper) ruleEls.upper.classList.toggle("is-met", /[A-Z]/.test(v));
+        if (ruleEls.lower) ruleEls.lower.classList.toggle("is-met", /[a-z]/.test(v));
+        if (ruleEls.digit) ruleEls.digit.classList.toggle("is-met", /[0-9]/.test(v));
+        if (ruleEls.symbol) ruleEls.symbol.classList.toggle("is-met", /[^A-Za-z0-9]/.test(v));
       });
     }
 

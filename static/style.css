@@ -407,16 +407,15 @@ html:not(.dark) .icon-sun {
   border-color: var(--primary);
 }
 
-/* shadcn-style Input Group with locked prefix addon */
+/* Inline Input Group (no boxed addon — seamless prefix like shadcn InputGroupAddon) */
 .input-group {
   display: flex;
-  align-items: stretch;
+  align-items: center;
   width: 100%;
   height: 2.85rem;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
   background: var(--background);
-  overflow: hidden;
   transition: border-color 160ms ease, box-shadow 160ms ease;
 }
 
@@ -426,14 +425,10 @@ html:not(.dark) .icon-sun {
 }
 
 .input-group-addon {
-  display: inline-flex;
-  align-items: center;
-  padding: 0 0.85rem;
-  border-right: 1px solid var(--border);
-  background: var(--muted);
+  padding-left: 0.9rem;
   color: var(--muted-foreground);
   font-family: var(--font-mono);
-  font-size: 0.9rem;
+  font-size: 0.92rem;
   user-select: none;
   flex-shrink: 0;
 }
@@ -442,7 +437,7 @@ html:not(.dark) .icon-sun {
   flex: 1;
   min-width: 0;
   height: 100%;
-  padding: 0 0.85rem;
+  padding: 0 0.9rem 0 0.1rem;
   border: 0;
   background: transparent;
   color: var(--foreground);
@@ -452,11 +447,49 @@ html:not(.dark) .icon-sun {
 
 .input-group-control::placeholder {
   color: var(--muted-foreground);
-  opacity: 0.75;
+  opacity: 0.65;
 }
 
 .input-group-control:focus {
   outline: none;
+}
+
+/* PAM + zxcvbn Policy Checklist */
+.policy-rules {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem 1.35rem;
+  list-style: none;
+  margin: 0 0 1.25rem;
+  padding: 0.9rem 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
+.policy-rule {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  font-size: 0.8125rem;
+  color: var(--muted-foreground);
+  transition: color 160ms ease;
+}
+
+.policy-rule .rule-dot {
+  width: 0.42rem;
+  height: 0.42rem;
+  border-radius: 9999px;
+  background: var(--border-strong);
+  flex-shrink: 0;
+  transition: background-color 160ms ease;
+}
+
+.policy-rule.is-met {
+  color: var(--pass);
+}
+
+.policy-rule.is-met .rule-dot {
+  background: var(--pass);
 }
 
 .input-eye-btn {
