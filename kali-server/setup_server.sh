@@ -15,7 +15,9 @@ set -euo pipefail
 SSH_USER="${1:-kali}"
 AUDITOR_IP="${2:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PAM_ZXCVBN_DST="/usr/local/sbin/passguard-zxcvbn-pam"
 CREATE_HELPER_DST="/usr/local/sbin/passguard-create-user"
+PAM_FILE="/etc/pam.d/common-password"
 
 if [[ "$EUID" -ne 0 ]]; then
   echo "[!] Please run with sudo: sudo bash $0 <ssh_user> [auditor_ip]"
@@ -27,9 +29,22 @@ if ! id "$SSH_USER" &>/dev/null; then
   exit 1
 fi
 
-echo "[1/7] Installing required packages (libpam-pwquality, libpwquality-tools, openssh-server, john)..."
+echo "[1/8] Installing required packages (libpam-pwquality, libpwquality-tools, openssh-server, john, python3)..."
 apt-get update -qq
-apt-get install -y libpam-pwquality libpwquality-tools openssh-server john
+apt-get install -y libpam-pwquality libpwquality-tools openssh-server john python3 python3-venv
+
+# Install zxcvbn for the PAM hook (prefer apt python3-zxcvbn, fallback to isolated venv)
+if ! python3 -c "import zxcvbn" &>/dev/null; then
+  if apt-cache show python3-zxcvbn &>/dev/null; then
+    apt-get install -y python3-zxcvbn
+  fi
+fi
+
+if ! python3 -c "import zxcvbn" &>/dev/null; then
+  echo "    Installing zxcvbn into /opt/passguard-pam-venv..."
+  python3 -m venv /opt/passguard-pam-venv
+  /opt/passguard-pam-venv/bin/pip install --quiet zxcvbn
+fi
 
 UNSHADOW_BIN="$(command -v unshadow || true)"
 if [[ -z "$UNSHADOW_BIN" ]]; then
@@ -38,9 +53,12 @@ if [[ -z "$UNSHADOW_BIN" ]]; then
 fi
 echo "    Found unshadow at: $UNSHADOW_BIN"
 
-echo "[2/7] Creating 6 test accounts (weak, medium, strong) with SHA-512 hashes..."
-# Created BEFORE enforcing strict PAM rules so weak legacy test passwords are set cleanly.
-# Using `chpasswd -c SHA512` creates $6$ hashes compatible with Hashcat (-m 1800).
+echo "[2/8] Creating 6 legacy test accounts (weak, medium, strong) with SHA-512 hashes..."
+# Temporarily strip our PAM zxcvbn hook if re-running setup_server.sh so chpasswd sets weak legacy users cleanly
+if [[ -f "$PAM_FILE" ]]; then
+  sed -i '/passguard-zxcvbn-pam/d' "$PAM_FILE"
+fi
+
 declare -A TEST_USERS=(
   ["pg_weak1"]="password123"
   ["pg_weak2"]="qwerty123"
@@ -60,36 +78,49 @@ for user in pg_weak1 pg_weak2 pg_weak3 pg_med1 pg_med2 pg_strong1; do
   printf '%s:%s\n' "$user" "${TEST_USERS[$user]}" | chpasswd -c SHA512
 done
 
-echo "[3/7] Configuring password aging (chage) on test accounts..."
+echo "[3/8] Configuring password aging (chage) on test accounts..."
 chage -m 1 -M 30 -W 7 pg_weak1
 chage -m 1 -M 90 -W 14 pg_strong1
 echo "    Applied password aging:"
 echo "      - pg_weak1:   min 1d, max 30d, warn 7d"
 echo "      - pg_strong1: min 1d, max 90d, warn 14d"
 
-echo "[4/7] Applying PAM password policy (/etc/security/pwquality.conf & common-password)..."
+echo "[4/8] Installing proactive PAM zxcvbn hook (${PAM_ZXCVBN_DST})..."
+cp "$SCRIPT_DIR/passguard-zxcvbn-pam" "$PAM_ZXCVBN_DST"
+chown root:root "$PAM_ZXCVBN_DST"
+chmod 755 "$PAM_ZXCVBN_DST"
+if printf 'password123\0' | "$PAM_ZXCVBN_DST" >/dev/null 2>&1; then
+  echo "[!] Unexpected: passguard-zxcvbn-pam accepted 'password123'!"
+  exit 1
+fi
+echo "    Verified ${PAM_ZXCVBN_DST} (blocks score < 3/4 and prints crack times)."
+
+echo "[5/8] Applying PAM policy (pwquality + zxcvbn + sha512)..."
 cp "$SCRIPT_DIR/pwquality.conf" /etc/security/pwquality.conf
 chmod 644 /etc/security/pwquality.conf
 
-# Ensure pam_unix in /etc/pam.d/common-password uses sha512 instead of yescrypt
-if [[ -f /etc/pam.d/common-password ]]; then
-  cp /etc/pam.d/common-password /etc/pam.d/common-password.passguard.bak
-  if grep -q "pam_unix.so" /etc/pam.d/common-password; then
-    sed -i 's/\byescrypt\b/sha512/g' /etc/pam.d/common-password
+if [[ -f "$PAM_FILE" ]]; then
+  if [[ ! -f "${PAM_FILE}.passguard.bak" ]]; then
+    cp "$PAM_FILE" "${PAM_FILE}.passguard.bak"
   fi
-  if ! grep -q "pam_pwquality.so" /etc/pam.d/common-password; then
-    sed -i '0,/pam_unix.so/s//pam_pwquality.so retry=3\npassword\t[success=1 default=ignore]\tpam_unix.so/' /etc/pam.d/common-password
+  if grep -q "pam_unix.so" "$PAM_FILE"; then
+    sed -i 's/\byescrypt\b/sha512/g' "$PAM_FILE"
   fi
+  if ! grep -q "pam_pwquality.so" "$PAM_FILE"; then
+    sed -i '0,/pam_unix.so/s//pam_pwquality.so retry=3\npassword\t[success=1 default=ignore]\tpam_unix.so/' "$PAM_FILE"
+  fi
+  sed -i '/passguard-zxcvbn-pam/d' "$PAM_FILE"
+  sed -i '/pam_unix\.so/i password\trequisite\tpam_exec.so expose_authtok stdout /usr/local/sbin/passguard-zxcvbn-pam' "$PAM_FILE"
 fi
-echo "    PAM policy applied (minlen=12, upper/lower/digit/symbol, dictcheck=1)."
+echo "    PAM policy active: pwquality (minlen=12, 4 classes, dictcheck) + zxcvbn (>=3/4) + sha512."
 
-echo "[5/7] Installing restricted account-creation helper (${CREATE_HELPER_DST})..."
+echo "[6/8] Installing restricted remote account-creation helper (${CREATE_HELPER_DST})..."
 cp "$SCRIPT_DIR/passguard-create-user" "$CREATE_HELPER_DST"
 chown root:root "$CREATE_HELPER_DST"
 chmod 755 "$CREATE_HELPER_DST"
-echo "    Installed ${CREATE_HELPER_DST} (enforces pg_* prefix + pwquality + SHA-512 + chage)."
+echo "    Installed ${CREATE_HELPER_DST} (enforces pg_* prefix + pwquality + zxcvbn + SHA-512 + chage)."
 
-echo "[6/7] Installing restricted sudoers rule (/etc/sudoers.d/passguard)..."
+echo "[7/8] Installing restricted sudoers rule (/etc/sudoers.d/passguard)..."
 cat > /etc/sudoers.d/passguard <<EOF
 # PassGuard — allow SSH auditor user to run unshadow and passguard-create-user only
 ${SSH_USER} ALL=(root) NOPASSWD: ${UNSHADOW_BIN} /etc/passwd /etc/shadow, ${CREATE_HELPER_DST}
@@ -98,7 +129,7 @@ chmod 440 /etc/sudoers.d/passguard
 visudo -c -f /etc/sudoers.d/passguard
 echo "    Sudoers rule installed and verified for user '${SSH_USER}'."
 
-echo "[7/7] Enabling OpenSSH server..."
+echo "[8/8] Enabling OpenSSH server..."
 systemctl enable --now ssh
 
 USER_HOME="$(getent passwd "$SSH_USER" | cut -d: -f6)"
@@ -134,7 +165,8 @@ fi
 
 echo ""
 echo "=== kali-server setup complete ==="
-echo "Verify password aging:  sudo chage -l pg_weak1"
-echo "Verify PAM rejection:   su - pg_weak1 -c passwd"
-echo "Verify sudoers scope:   sudo -l -U ${SSH_USER}"
-echo "This VM's IP addresses: $(hostname -I)"
+echo "Test CLI proactive zxcvbn + PAM:  sudo adduser pg_test"
+echo "Test password change rejection:   su - pg_weak1 -c passwd"
+echo "Verify password aging:            sudo chage -l pg_weak1"
+echo "Verify sudoers scope:             sudo -l -U ${SSH_USER}"
+echo "This VM's IP addresses:           $(hostname -I)"

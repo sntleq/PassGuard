@@ -7,12 +7,13 @@
 <section class="hero-band">
   <div>
     <h1 class="hero-title">
-      Audit stored <span class="accent-word">accounts</span> and block weak credentials.
+      Audit account <span class="accent-word">hashes</span> across the wire.
     </h1>
     <p class="hero-lead">
-      Pull SHA-512 hashes from <code>kali-server</code> over key-only SSH, crack weak
-      passwords with <code>Hashcat</code>, estimate crack times with <code>zxcvbn</code>,
-      and proactively reject weak accounts before they are created.
+      Pull combined shadow entries from <code>kali-server</code> over key-only SSH,
+      crack weak SHA-512 hashes with <code>Hashcat</code>, score recovered passwords
+      with <code>zxcvbn</code>, and enforce proactive password rules on both the
+      server CLI and dashboard.
     </p>
   </div>
 </section>
@@ -28,7 +29,7 @@
   </div>
 
   <div class="surface-panel">
-    <form method="post" action="{{ url_for('account_audit') }}" id="account-audit-form">
+    <form method="post" action="{{ url_for('dashboard') }}" id="account-audit-form">
       <div class="form-grid-2">
         <div>
           <label for="server_ip" class="field-label">kali-server IP address</label>
@@ -161,7 +162,7 @@
               <th>Status</th>
               <th>zxcvbn Score</th>
               <th>Est. Crack Time</th>
-              <th>Plaintext &amp; Weakness Analysis</th>
+              <th>Plaintext &amp; Feedback</th>
             </tr>
           </thead>
           <tbody>
@@ -259,18 +260,21 @@
 
       <div class="form-grid-2">
         <div>
-          <label for="username" class="field-label">New username (pg_* prefix)</label>
-          <input
-            type="text"
-            id="username"
-            name="username"
-            class="text-input"
-            placeholder="pg_alice"
-            value="{{ reg_username }}"
-            pattern="^pg_[a-z0-9_-]{1,28}$"
-            title="Start with pg_ followed by lowercase letters, digits, underscores, or hyphens"
-            required
-          />
+          <label for="username" class="field-label">Username</label>
+          <div class="input-group">
+            <span class="input-group-addon" aria-hidden="true">{{ cfg.reg_prefix }}</span>
+            <input
+              type="text"
+              id="username"
+              name="username"
+              class="input-group-control"
+              placeholder="alice"
+              value="{{ reg_suffix }}"
+              pattern="^[a-z0-9_-]{1,28}$"
+              title="Lowercase letters, digits, underscores, or hyphens"
+              required
+            />
+          </div>
         </div>
         <div>
           <label for="reg-password" class="field-label">Candidate password</label>
@@ -280,7 +284,7 @@
               id="reg-password"
               name="password"
               class="text-input"
-              placeholder="Enter password to check &amp; provision..."
+              placeholder="Enter password to evaluate &amp; register..."
               required
             />
             <button
@@ -314,7 +318,7 @@
           </svg>
         </button>
         <span class="field-note" style="margin: 0;">
-          Scored with <code>zxcvbn</code> first; passing passwords are also verified by <code>kali-server</code> PAM <code>pwquality</code> before creation.
+          Same <code>zxcvbn</code> + PAM <code>pwquality</code> rules enforced when running <code>adduser</code> / <code>passwd</code> directly on <code>kali-server</code>.
         </span>
       </div>
     </form>
@@ -493,7 +497,6 @@
 {% block scripts %}
 <script>
   (function () {
-    // Loading state for Account Audit
     var auditForm = document.getElementById("account-audit-form");
     var auditBtn = document.getElementById("run-audit-btn");
     var auditHint = document.getElementById("running-hint");
@@ -506,7 +509,6 @@
       });
     }
 
-    // Keep registration server_ip synced with top IP input
     var ipInput = document.getElementById("server_ip");
     var regIpInput = document.getElementById("reg_server_ip");
     if (ipInput && regIpInput) {
@@ -515,7 +517,6 @@
       });
     }
 
-    // Show/hide password toggle
     var pwInput = document.getElementById("reg-password");
     var toggleBtn = document.getElementById("toggle-pw");
     var eyeShow = document.getElementById("eye-show");
@@ -533,7 +534,6 @@
       });
     }
 
-    // Scroll to registration verdict after POST /register
     {% if scroll_to %}
     var target = document.getElementById("{{ scroll_to }}");
     if (target) {

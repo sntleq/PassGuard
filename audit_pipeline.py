@@ -1,12 +1,10 @@
 """
-PassGuard Account Audit & Proactive Enforcement Pipeline
+PassGuard Account Audit Pipeline (kali-auditor)
 
-Two integrated flows built on existing security tools:
-  1. Account Audit (Reactive):
-       SSH (sudo unshadow) -> Hashcat (-m 1800, SHA-512) -> zxcvbn crack-time & weakness analysis
-  2. Account Registration (Proactive):
-       zxcvbn policy gate (blocks score < threshold) -> SSH (sudo passguard-create-user)
-       -> kali-server PAM pwquality (pwscore) + useradd + SHA-512 + chage
+End-to-end reactive audit flow using existing security tools:
+  1. SSH wrapper (scripts/pull_unshadow.sh) -> pulls `sudo unshadow /etc/passwd /etc/shadow`
+  2. Hashcat (-m 1800, SHA-512 crypt)       -> cracks stored account hashes against a wordlist
+  3. zxcvbn                                 -> scores each cracked password for crack-time & weakness analysis
 """
 
 from __future__ import annotations
@@ -31,7 +29,7 @@ CREATE_USER_SCRIPT = BASE_DIR / "scripts" / "create_remote_user.sh"
 SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
 SAFE_USER_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 SAFE_BIN_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
-SAFE_NEW_ACCOUNT_RE = re.compile(r"^pg_[a-z0-9_-]{1,28}$")
+SAFE_NEW_ACCOUNT_RE = re.compile(r"^pg[_-][a-z0-9_-]{1,28}$")
 
 SCORE_META = {
     0: {"label": "Very Weak", "css": "score-0"},
@@ -447,27 +445,34 @@ def run_account_audit(
 
 
 def register_remote_account(
-    username: str,
+    username_suffix: str,
     password: str,
     server_ip: str,
     ssh_user: str,
     ssh_key: str,
+    user_prefix: str = "pg_",
     score_threshold: int = 3,
 ) -> RegistrationResult:
     """
     Proactively evaluate a new account's password with zxcvbn.
+    - Joins user_prefix (e.g. 'pg_') + username_suffix (e.g. 'alice' -> 'pg_alice').
     - Blocks immediately if zxcvbn score < score_threshold.
     - Otherwise invokes the restricted SSH helper on kali-server, which also checks
-      PAM pwquality (pwscore) and provisions the Linux account with SHA-512 + chage.
+      PAM pwquality (pwscore) + zxcvbn and provisions the Linux account with SHA-512 + chage.
     """
-    username = username.strip().lower()
-    if not SAFE_NEW_ACCOUNT_RE.match(username):
+    prefix = user_prefix if user_prefix in ("pg_", "pg-") else "pg_"
+    raw_suffix = username_suffix.strip().lower()
+    if raw_suffix.startswith(prefix):
+        raw_suffix = raw_suffix[len(prefix):]
+    username = f"{prefix}{raw_suffix}"
+
+    if not raw_suffix or not SAFE_NEW_ACCOUNT_RE.match(username):
         return RegistrationResult(
             username=username,
             status="error",
             message=(
-                "Username must start with 'pg_' and contain only lowercase letters, "
-                "digits, underscores, or hyphens (e.g. pg_alice)."
+                "Account name must contain only lowercase letters, digits, underscores, "
+                f"or hyphens (resulting in e.g. {prefix}alice)."
             ),
         )
 
@@ -486,7 +491,7 @@ def register_remote_account(
         )
 
     evaluation = evaluate_password(
-        password, threshold=score_threshold, user_inputs=[username]
+        password, threshold=score_threshold, user_inputs=[username, raw_suffix]
     )
 
     if not evaluation.passed:
@@ -500,7 +505,6 @@ def register_remote_account(
             evaluation=evaluation,
         )
 
-    # Passed zxcvbn — now enforce PAM pwquality and create the user on kali-server
     if not server_ip or not SAFE_HOST_RE.match(server_ip):
         return RegistrationResult(
             username=username,
@@ -582,7 +586,7 @@ def register_remote_account(
         )
 
     err_msg = (proc.stderr or proc.stdout or "Unknown SSH error").strip()
-    if proc.returncode == 6 or "PAM pwquality" in err_msg:
+    if proc.returncode == 6 or "PAM" in err_msg:
         return RegistrationResult(
             username=username,
             status="blocked_pam",

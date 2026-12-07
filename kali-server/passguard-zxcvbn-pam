@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""
+PassGuard PAM zxcvbn hook — installed to /usr/local/sbin/passguard-zxcvbn-pam
+Called by /etc/pam.d/common-password via:
+    password requisite pam_exec.so expose_authtok stdout /usr/local/sbin/passguard-zxcvbn-pam
+
+Reads the candidate password from stdin (NUL-terminated by pam_exec expose_authtok),
+scores it with zxcvbn, prints crack-time estimates & feedback to stdout (shown directly
+in the user's terminal during `passwd` or `adduser`), and exits non-zero if score < 3.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+# Support either system python3-zxcvbn or the fallback venv created by setup_server.sh
+VENV_SITE = "/opt/passguard-pam-venv"
+if os.path.isdir(VENV_SITE):
+    for root, dirs, _ in os.walk(VENV_SITE):
+        if "site-packages" in dirs:
+            sp = os.path.join(root, "site-packages")
+            if sp not in sys.path:
+                sys.path.insert(0, sp)
+            break
+
+from zxcvbn import zxcvbn  # noqa: E402
+
+THRESHOLD = int(os.environ.get("PASSGUARD_SCORE_THRESHOLD", "3"))
+LABELS = {
+    0: "Very Weak",
+    1: "Weak",
+    2: "Fair",
+    3: "Strong",
+    4: "Very Strong",
+}
+
+
+def main() -> int:
+    # pam_exec expose_authtok writes the candidate password terminated by a NUL byte
+    raw = sys.stdin.read()
+    password = raw.rstrip("\x00\r\n")
+    if not password:
+        print("[PassGuard] Empty password rejected.")
+        return 1
+
+    pam_user = os.environ.get("PAM_USER", "")
+    user_inputs = [pam_user] if pam_user else []
+
+    res = zxcvbn(password, user_inputs=user_inputs)
+    score = int(res["score"])
+    label = LABELS.get(score, "Unknown")
+    ct = res["crack_times_display"]
+    fb = res["feedback"]
+
+    print("")
+    print("=== PassGuard Proactive Password Check (zxcvbn) ===")
+    print(f"  Score:            {score}/4 ({label})  [required >= {THRESHOLD}/4]")
+    print(f"  Estimated guesses:{int(res['guesses']):,}")
+    print(f"  Offline (slow):   {ct['offline_slow_hashing_1e4_per_second']}")
+    print(f"  Offline (fast):   {ct['offline_fast_hashing_1e10_per_second']}")
+    print(f"  Online (100/hr):  {ct['online_throttling_100_per_hour']}")
+
+    if fb.get("warning"):
+        print(f"  Warning:          {fb['warning']}")
+    for tip in fb.get("suggestions") or []:
+        print(f"  Suggestion:       {tip}")
+
+    if score < THRESHOLD:
+        print("  Verdict:          REJECTED (password too weak)")
+        print("===================================================")
+        return 1
+
+    print("  Verdict:          ACCEPTED")
+    print("===================================================")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -2,8 +2,8 @@
 # PassGuard — restricted root helper installed to /usr/local/sbin/passguard-create-user
 # Invoked via NOPASSWD sudo over SSH with NO arguments.
 # Reads two lines from stdin:
-#   Line 1: username (must match ^pg_[a-z0-9_-]{1,28}$)
-#   Line 2: password (validated against /etc/security/pwquality.conf via pwscore)
+#   Line 1: username (must match ^pg[_-][a-z0-9_-]{1,28}$)
+#   Line 2: password (validated against /etc/security/pwquality.conf via pwscore + zxcvbn)
 
 set -euo pipefail
 
@@ -20,8 +20,8 @@ fi
 IFS= read -r USERNAME || true
 IFS= read -r PASSWORD || true
 
-if [[ ! "$USERNAME" =~ ^pg_[a-z0-9_-]{1,28}$ ]]; then
-  echo "Invalid username '$USERNAME'. Must start with 'pg_' and contain only lowercase letters, digits, '_' or '-' (max 31 chars)." >&2
+if [[ ! "$USERNAME" =~ ^pg[_-][a-z0-9_-]{1,28}$ ]]; then
+  echo "Invalid username '$USERNAME'. Must start with 'pg_' or 'pg-' and contain only lowercase letters, digits, '_' or '-' (max 31 chars)." >&2
   exit 3
 fi
 
@@ -41,6 +41,14 @@ if command -v pwscore &>/dev/null; then
   if ! PWSCORE_OUT="$(printf '%s\n' "$PASSWORD" | pwscore "$USERNAME" 2>&1)"; then
     REASON="$(echo "$PWSCORE_OUT" | tr '\n' ' ' | sed 's/  */ /g; s/^ *//; s/ *$//')"
     echo "Rejected by kali-server PAM pwquality policy: ${REASON}" >&2
+    exit 6
+  fi
+fi
+
+# Also verify via kali-server's zxcvbn PAM hook for parity with CLI adduser/passwd
+if [[ -x /usr/local/sbin/passguard-zxcvbn-pam ]]; then
+  if ! PAM_USER="$USERNAME" printf '%s\0' "$PASSWORD" | /usr/local/sbin/passguard-zxcvbn-pam >/dev/null 2>&1; then
+    echo "Rejected by kali-server zxcvbn PAM policy (score below threshold)." >&2
     exit 6
   fi
 fi

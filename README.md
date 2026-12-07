@@ -2,10 +2,14 @@
 
 A configuration-first password policy enforcement and account auditing lab built on two Kali Linux VMs.
 
-- **VM 1 (`kali-server`):** Enforces OS-level password rules via `libpam-pwquality`, holds 6 legacy test accounts (`pg_weak1`..`pg_strong1`) with password aging (`chage`), locks down OpenSSH to key-only auth from `kali-auditor`'s static IP, and allows passwordless `sudo` strictly for `unshadow` and `/usr/local/sbin/passguard-create-user`.
-- **VM 2 (`kali-auditor`):** Runs a unified single-page Flask dashboard combining:
-  - **Stored Account Audit (Reactive):** Pulls SHA-512 hashes over SSH via `scripts/pull_unshadow.sh`, cracks weak/medium hashes with `Hashcat (-m 1800)`, and automatically scores every cracked password with `zxcvbn` to show crack-time estimates and weakness patterns.
-  - **Account Registration Gate (Proactive):** Evaluates candidate `pg_*` accounts with `zxcvbn` first, blocks weak passwords before they ever reach `kali-server`, and provisions passing accounts over SSH via `passguard-create-user` (which double-checks `kali-server`'s PAM `pwquality` policy via `pwscore`, hashes with SHA-512, and applies `chage` aging).
+- **VM 1 (`kali-server`) — Proactive OS-Level Enforcement:**
+  - Enforces password complexity via `libpam-pwquality` (`minlen=12`, upper/lower/digit/symbol, `dictcheck=1`).
+  - Hooks **`zxcvbn`** directly into Linux PAM via `pam_exec.so expose_authtok stdout` (`/usr/local/sbin/passguard-zxcvbn-pam`): running `sudo adduser <user>` or `passwd` on `kali-server` prints the `zxcvbn` score, crack times, warnings, and suggestions in the terminal and **blocks** passwords below `3/4`.
+  - Holds 6 legacy test accounts (`pg_weak1`..`pg_strong1`) with SHA-512 (`$6$`) hashes and `chage` aging.
+  - Locks OpenSSH to key-only auth from `kali-auditor`'s static IP and restricts `sudoers` strictly to `unshadow` and `/usr/local/sbin/passguard-create-user`.
+- **VM 2 (`kali-auditor`) — Single-Page Account Audit & Provisioning Dashboard:**
+  - **Stored Account Audit (Reactive):** Pulls hashes over SSH (`sudo unshadow`), cracks weak SHA-512 hashes with `Hashcat (-m 1800)`, and scores every recovered password with `zxcvbn` for crack-time estimates and weakness feedback.
+  - **Register Account (Proactive):** Uses a prefixed `pg_` input group to evaluate new accounts with `zxcvbn` first, blocks weak passwords before they reach `kali-server`, and creates passing accounts over SSH (double-checked against `kali-server`'s `pwquality` + `zxcvbn` rules + `chage` aging).
 
 ---
 
@@ -14,7 +18,7 @@ A configuration-first password policy enforcement and account auditing lab built
 ```text
 PassGuard/
 ├── app.py                        # Single-page Flask dashboard (Audit + Proactive Registration)
-├── audit_pipeline.py             # SSH -> Hashcat -> zxcvbn audit & proactive registration logic
+├── audit_pipeline.py             # SSH -> Hashcat -> zxcvbn audit & remote registration logic
 ├── scripts/
 │   ├── pull_unshadow.sh          # SSH wrapper calling `sudo unshadow /etc/passwd /etc/shadow`
 │   └── create_remote_user.sh     # SSH wrapper calling `sudo /usr/local/sbin/passguard-create-user`
@@ -28,8 +32,9 @@ PassGuard/
 ├── .env.example
 └── kali-server/                  # Files for VM 1 (kali-server)
     ├── pwquality.conf            # minlen=12, u/l/d/o classes, dictcheck=1
-    ├── common-password.snippet
-    ├── passguard-create-user     # Restricted root helper (pg_* only, pwscore, SHA-512, chage)
+    ├── passguard-zxcvbn-pam      # PAM pam_exec hook running zxcvbn on adduser/passwd
+    ├── passguard-create-user     # Restricted root helper (pg_* only, pwscore + zxcvbn, SHA-512, chage)
+    ├── common-password.snippet   # PAM stack reference
     ├── sudoers-passguard         # NOPASSWD for unshadow + passguard-create-user only
     ├── sshd-passguard.conf       # Key-only SSH restricted to kali-auditor IP
     └── setup_server.sh           # Automated setup script for kali-server
@@ -107,6 +112,11 @@ Open `http://127.0.0.1:5000` inside `kali-auditor` (or `http://192.168.56.20:500
 
 ## 5. Demo Walkthrough
 
-1. **Reactive Account Audit:** Click **Run Account Audit** — pulls the 6 legacy `pg_*` accounts over SSH, cracks 5/6 with Hashcat, and displays each cracked account's `zxcvbn` score, estimated crack time, and detected weakness patterns while `pg_strong1` resists.
-2. **Proactive Registration (Blocked):** Try registering `pg_alice` with `password123` — blocked immediately by `zxcvbn` with full crack-time estimates and feedback; account is never created on `kali-server`.
-3. **Proactive Registration (Allowed):** Register `pg_alice` with a strong password (e.g., `K9!rT4#mW8$vP2&q`) — passes `zxcvbn` + `kali-server` PAM `pwquality` (`pwscore`), creates the real Linux account with SHA-512 + 90-day `chage` aging, and appears as **`RESISTED`** when you re-run **Run Account Audit**.
+1. **Proactive OS Enforcement on `kali-server` (`sudo adduser pg_cli`):**
+   - Try `Qwerty12345!` (12 chars, upper/lower/digit/symbol—passes basic `pwquality`!) → intercepted by **`passguard-zxcvbn-pam`**, prints score, crack times, and keyboard-pattern warning in the terminal, and **REJECTS** it.
+   - Try `V9!mK2#xP7$qL4&rT8` → prints `4/4 (Very Strong)` / `centuries`, **ACCEPTED**, and saves as SHA-512.
+2. **Proactive Dashboard Registration (`http://127.0.0.1:5000/#register`):**
+   - Type `alice` into the `pg_` input group with `password123` → **BLOCKED** by `zxcvbn` with full crack-time estimates and Feedback.
+   - Try `K9!rT4#mW8$vP2&q` → passes `zxcvbn` + `kali-server` PAM `pwquality` and creates `pg_alice`.
+3. **Reactive Account Audit (`http://127.0.0.1:5000`):**
+   - Click **Run Account Audit** → cracks legacy weak/medium accounts with Hashcat and scores them with `zxcvbn`, while `pg_strong1`, `pg_cli`, and `pg_alice` show **`RESISTED`**.
